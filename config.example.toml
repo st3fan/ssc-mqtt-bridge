@@ -1,0 +1,64 @@
+# Example configuration for ssc-mqtt-bridge
+
+[device]
+# Logical identifier used in MQTT topics: deck/{profile}/{id}/...
+id = "s6"
+
+# Optional USB VID/PID filters (decimal or 0x-prefixed hex).
+# When omitted, all known S6 / Mirabox N3 / Ajazz AKP03 / Soomfon variants are tried.
+# Streonor Stream Controller Mini S6 uses 0x1500:0x3006 (protocol_version = 3).
+# vid = 0x1500
+# pid = 0x3006
+
+# HID usage page / usage ID (default matches Mirabox/Ajazz/Streonor vendor interface)
+usage_page = 65440
+usage_id = 1
+
+# Optional USB serial number filter when multiple devices are attached
+# serial = "C511D378102C"
+
+# Optional protocol version override (1, 2, or 3). Leave unset to auto-detect from VID/PID table.
+# protocol_version = 3
+
+# Initial display backlight brightness (0..=100)
+brightness = 80
+
+# Periodic device keep-alive heartbeat interval in seconds (0 disables keep-alive).
+# Matches ssc-tester's 2-second keep_alive loop required by the Mini S6.
+keep_alive_secs = 2
+
+[display]
+# Target key image dimensions in pixels (64x64 for protocol v3, 60x60 for protocol v2)
+width = 64
+height = 64
+
+# Rotation applied before encoding to JPEG (0, 90, 180, or 270)
+rotation = 90
+
+# JPEG encoder quality (1..=100)
+jpeg_quality = 90
+
+# Optional path to a custom TrueType/OpenType font file (defaults to embedded DejaVu Sans Bold)
+# font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+# Optional directory containing icon image files referenced by `icon` in JSON key payloads
+# icons_dir = "./icons"
+
+[profiles]
+# Virtual deck profiles. Must be non-empty, unique, and must not be "_system" or contain '/', '+', '#'.
+names = ["work", "obs", "media"]
+
+# Optional initial active profile (defaults to first entry in `names`)
+initial = "work"
+
+# "cycle": scene_0 cycles through all profiles; scene_1 and scene_2 publish to MQTT.
+# "direct": scene_0..2 switch directly to profiles[0..2].
+switch_mode = "cycle"
+
+[mqtt]
+host = "127.0.0.1"
+port = 1883
+client_id = "ssc-mqtt-bridge"
+keep_alive_secs = 30
+# username = "mqtt-user"
+# password = "mqtt-password"
