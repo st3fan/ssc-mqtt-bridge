@@ -9,6 +9,7 @@ use crate::types::{ProfileSwitchMode, Rotation};
 pub const DEFAULT_USAGE_PAGE: u16 = 65440;
 pub const DEFAULT_USAGE_ID: u16 = 1;
 pub const DEFAULT_BRIGHTNESS: u8 = 80;
+pub const DEFAULT_DEVICE_KEEP_ALIVE_SECS: u64 = 2;
 pub const DEFAULT_DISPLAY_SIZE: u32 = 64;
 pub const DEFAULT_JPEG_QUALITY: u8 = 90;
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
@@ -58,6 +59,8 @@ pub struct DeviceConfig {
     pub protocol_version: Option<usize>,
     #[serde(default = "default_brightness")]
     pub brightness: u8,
+    #[serde(default = "default_device_keep_alive_secs")]
+    pub keep_alive_secs: u64,
 }
 
 impl Default for DeviceConfig {
@@ -71,6 +74,7 @@ impl Default for DeviceConfig {
             serial: None,
             protocol_version: None,
             brightness: default_brightness(),
+            keep_alive_secs: default_device_keep_alive_secs(),
         }
     }
 }
@@ -175,6 +179,10 @@ fn default_usage_id() -> u16 {
 
 fn default_brightness() -> u8 {
     DEFAULT_BRIGHTNESS
+}
+
+fn default_device_keep_alive_secs() -> u64 {
+    DEFAULT_DEVICE_KEEP_ALIVE_SECS
 }
 
 fn default_display_dim() -> u32 {
@@ -320,6 +328,7 @@ mod tests {
         assert_eq!(cfg.device.usage_page, 65440);
         assert_eq!(cfg.device.usage_id, 1);
         assert_eq!(cfg.device.brightness, 80);
+        assert_eq!(cfg.device.keep_alive_secs, 2);
         assert_eq!(cfg.display.width, 64);
         assert_eq!(cfg.display.height, 64);
         assert_eq!(cfg.display.rotation, Rotation::Rot90);
@@ -343,6 +352,7 @@ usage_id = 1
 serial = "ABC123"
 protocol_version = 3
 brightness = 65
+keep_alive_secs = 5
 
 [display]
 width = 60
@@ -372,6 +382,7 @@ password = "p"
         assert_eq!(cfg.device.serial.as_deref(), Some("ABC123"));
         assert_eq!(cfg.device.protocol_version, Some(3));
         assert_eq!(cfg.device.brightness, 65);
+        assert_eq!(cfg.device.keep_alive_secs, 5);
         assert_eq!(cfg.display.width, 60);
         assert_eq!(cfg.display.height, 60);
         assert_eq!(cfg.display.rotation, Rotation::Rot180);

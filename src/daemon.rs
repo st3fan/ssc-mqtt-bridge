@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::MissedTickBehavior;
 use tracing::{error, info, warn};
 
 use crate::config::DeviceConfig;
@@ -11,9 +12,19 @@ use crate::device::{DeckDevice, DeviceCommand, DeviceError};
 use crate::render::KeyRenderer;
 use crate::types::{CoreOutput, HardwareEvent, MqttInbound, MqttPublish};
 
-const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 pub struct CoreChannels {
     pub hw_event_rx: mpsc::Receiver<HardwareEvent>,
@@ -122,9 +133,25 @@ pub async fn run_hardware_session(
     hw_event_tx: &mpsc::Sender<HardwareEvent>,
     hw_cmd_rx: &mut mpsc::Receiver<DeviceCommand>,
     shutdown: &mut watch::Receiver<bool>,
+    keep_alive_interval: Option<Duration>,
 ) -> Result<(), DeviceError> {
-    let mut keep_alive = tokio::time::interval(KEEP_ALIVE_INTERVAL);
-    keep_alive.tick().await;
+    // Dedicated keep-alive task matching ssc-tester: fires immediately on connect, then every period.
+    let (ka_err_tx, mut ka_err_rx) = oneshot::channel::<DeviceError>();
+    let _keep_alive_guard = AbortOnDrop(keep_alive_interval.map(|period| {
+        let ka_device = Arc::clone(&device);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(period);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                if let Err(err) = ka_device.keep_alive().await {
+                    let _ = ka_err_tx.send(err);
+                    break;
+                }
+            }
+        })
+    }));
+    let keep_alive_enabled = keep_alive_interval.is_some();
 
     loop {
         tokio::select! {
@@ -133,6 +160,12 @@ pub async fn run_hardware_session(
                     info!("hardware session shutting down");
                     let _ = device.shutdown().await;
                     return Ok(());
+                }
+            }
+            ka_res = &mut ka_err_rx, if keep_alive_enabled => {
+                match ka_res {
+                    Ok(err) => return Err(err),
+                    Err(_) => return Err(DeviceError::Disconnected),
                 }
             }
             events_res = device.read_events() => {
@@ -160,9 +193,6 @@ pub async fn run_hardware_session(
                     }
                 }
             }
-            _ = keep_alive.tick() => {
-                device.keep_alive().await?;
-            }
         }
     }
 }
@@ -175,7 +205,14 @@ pub async fn run_with_mock_device(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let _ = hw_connected_tx.send(()).await;
-    if let Err(err) = run_hardware_session(device, &hw_event_tx, &mut hw_cmd_rx, &mut shutdown).await
+    if let Err(err) = run_hardware_session(
+        device,
+        &hw_event_tx,
+        &mut hw_cmd_rx,
+        &mut shutdown,
+        Some(DEFAULT_KEEP_ALIVE_INTERVAL),
+    )
+    .await
     {
         warn!(error = %err, "mock hardware session ended with error");
     }
@@ -189,6 +226,11 @@ pub async fn run_with_mirajazz_supervisor(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut backoff = INITIAL_RECONNECT_BACKOFF;
+    let keep_alive_interval = if device_config.keep_alive_secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(device_config.keep_alive_secs))
+    };
 
     loop {
         if *shutdown.borrow() {
@@ -204,8 +246,14 @@ pub async fn run_with_mirajazz_supervisor(
                 while hw_cmd_rx.try_recv().is_ok() {}
                 let _ = hw_connected_tx.send(()).await;
 
-                match run_hardware_session(device, &hw_event_tx, &mut hw_cmd_rx, &mut shutdown)
-                    .await
+                match run_hardware_session(
+                    device,
+                    &hw_event_tx,
+                    &mut hw_cmd_rx,
+                    &mut shutdown,
+                    keep_alive_interval,
+                )
+                .await
                 {
                     Ok(()) => {
                         if *shutdown.borrow() {
@@ -237,5 +285,108 @@ pub async fn run_with_mirajazz_supervisor(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct KeepAliveTestDevice {
+        calls: AtomicUsize,
+        fail_on: Option<usize>,
+        notify: Notify,
+    }
+
+    #[async_trait]
+    impl DeckDevice for KeepAliveTestDevice {
+        async fn read_events(&self) -> Result<Vec<HardwareEvent>, DeviceError> {
+            std::future::pending().await
+        }
+
+        async fn set_key_image(&self, _key: u8, _jpeg_bytes: Vec<u8>) -> Result<(), DeviceError> {
+            Ok(())
+        }
+
+        async fn set_brightness(&self, _percent: u8) -> Result<(), DeviceError> {
+            Ok(())
+        }
+
+        async fn keep_alive(&self) -> Result<(), DeviceError> {
+            let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+            self.notify.notify_waiters();
+            if self.fail_on == Some(n) {
+                return Err(DeviceError::Disconnected);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_alive_fires_immediately_and_repeats() {
+        let dev = Arc::new(KeepAliveTestDevice {
+            calls: AtomicUsize::new(0),
+            fail_on: None,
+            notify: Notify::new(),
+        });
+        let device: Arc<dyn DeckDevice> = dev.clone();
+        let (hw_event_tx, _hw_event_rx) = mpsc::channel(4);
+        let (_hw_cmd_tx, mut hw_cmd_rx) = mpsc::channel(4);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            run_hardware_session(
+                device,
+                &hw_event_tx,
+                &mut hw_cmd_rx,
+                &mut shutdown_rx,
+                Some(Duration::from_millis(20)),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while dev.calls.load(Ordering::Acquire) < 3 {
+                dev.notify.notified().await;
+            }
+        })
+        .await
+        .expect("expected keep_alive to fire immediately and repeat");
+
+        let _ = shutdown_tx.send(true);
+        let res = task.await.unwrap();
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn keep_alive_error_terminates_session() {
+        let dev = Arc::new(KeepAliveTestDevice {
+            calls: AtomicUsize::new(0),
+            fail_on: Some(1),
+            notify: Notify::new(),
+        });
+        let device: Arc<dyn DeckDevice> = dev.clone();
+        let (hw_event_tx, _hw_event_rx) = mpsc::channel(4);
+        let (_hw_cmd_tx, mut hw_cmd_rx) = mpsc::channel(4);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_hardware_session(
+                device,
+                &hw_event_tx,
+                &mut hw_cmd_rx,
+                &mut shutdown_rx,
+                Some(Duration::from_secs(60)),
+            ),
+        )
+        .await
+        .expect("session should exit promptly on immediate keep_alive error");
+
+        assert!(matches!(res, Err(DeviceError::Disconnected)));
+        assert_eq!(dev.calls.load(Ordering::Acquire), 1);
     }
 }

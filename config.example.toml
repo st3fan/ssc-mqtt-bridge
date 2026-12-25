@@ -23,6 +23,10 @@ usage_id = 1
 # Initial display backlight brightness (0..=100)
 brightness = 80
 
+# Periodic device keep-alive heartbeat interval in seconds (0 disables keep-alive).
+# Matches ssc-tester's 2-second keep_alive loop required by the Mini S6.
+keep_alive_secs = 2
+
 [display]
 # Target key image dimensions in pixels (64x64 for protocol v3, 60x60 for protocol v2)
 width = 64
